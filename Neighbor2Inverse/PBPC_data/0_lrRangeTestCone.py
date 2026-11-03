@@ -27,8 +27,8 @@ Autocast runs with its weight cache disabled (as training_step_cone does per upd
 every forward pass uses the current weights.
 
 The training data path is the same as training_step_cone: shuffled training scans,
-CONE_NUM_REALIZATIONS fresh Neighbor masks per scan, CONE_MINI_BATCH_SIZE slices per
-optimizer step, per-scan normalization, the optimizer from configure_optimizers, and
+CONE_NUM_REALIZATIONS fresh Neighbor masks per scan, cone_mini_batch_size slices per
+optimizer step (lightning_params, default 8), per-scan normalization, the optimizer from configure_optimizers, and
 bf16 autocast when the YAML uses precision "bf16-mixed".
 
 Run from PBPC_data/:
@@ -193,8 +193,8 @@ def main():
                         print(f"[{k}/{n}] {scan_id}: realization {realization_idx}/{len(slice_groups)}")
                         reco_sub1, reco_sub2 = model.make_cone_pair(data, det_off, src_off, sample_offset_m=smp_off)
 
-                        for start in range(0, slice_group.numel(), model.CONE_MINI_BATCH_SIZE):
-                            idx = slice_group[start:start + model.CONE_MINI_BATCH_SIZE]
+                        for start in range(0, slice_group.numel(), model.cone_mini_batch_size):
+                            idx = slice_group[start:start + model.cone_mini_batch_size]
 
                             lr = lightning_exponential_lr(k, args.min_lr, args.max_lr, n)
                             for group in optimizer.param_groups:

@@ -325,6 +325,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
                 cone_n_projections = None,
                 reg_weight_max = None,
                 ema_decays = None,
+                cone_mini_batch_size = None,
 
                 ):
         
@@ -349,6 +350,20 @@ class Neighbor2InverseSlice(pl.LightningModule):
         self.cone_num_realizations = int(cone_num_realizations)
         self.cone_slices_per_realization = cone_slices_per_realization
         self.cone_mix_realizations = bool(cone_mix_realizations)
+        # Training slices per optimizer update (None -> CONE_MINI_BATCH_SIZE = 8). With "split", each
+        # realization has 48 slices, so 4 / 8 / 12 / 16 / 24 give equal batches (12 / 6 / 4 / 3 / 2
+        # updates per realization); otherwise each realization's last batch is smaller.
+        # Note: ema_decays act per update, so a different batch size changes their window in epochs.
+        if cone_mini_batch_size is None:
+            self.cone_mini_batch_size = self.CONE_MINI_BATCH_SIZE
+        else:
+            if isinstance(cone_mini_batch_size, bool) or int(cone_mini_batch_size) != cone_mini_batch_size \
+                    or int(cone_mini_batch_size) < 1:
+                raise ValueError(f"cone_mini_batch_size must be a positive integer, got {cone_mini_batch_size!r}")
+            self.cone_mini_batch_size = int(cone_mini_batch_size)
+            if self.cone_mini_batch_size != self.CONE_MINI_BATCH_SIZE:
+                print(f"Cone training mini-batch size: {self.cone_mini_batch_size} slices per update "
+                      f"(default {self.CONE_MINI_BATCH_SIZE})")
         # Frames per scan (exact); must match coneBeam_params.total_rotation_deg (first-to-last arc).
         # None -> CONE_N_PROJECTIONS (2024, the original dataset).
         self.cone_n_projections = (int(cone_n_projections) if cone_n_projections is not None
@@ -553,7 +568,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
     # CONE_SLICE_MARGIN.
     CONE_TIE_EDGE_ROWS = 8
     CONE_NUM_REALIZATIONS = 4  # fresh Neighbor masks per training scan
-    CONE_MINI_BATCH_SIZE = 8   # training slices per optimizer step
+    CONE_MINI_BATCH_SIZE = 8   # default training slices per optimizer step (cone_mini_batch_size)
 
     def _unpack_cone_batch(self, batch):
         """Unwrap a cone DataLoader batch (batch size 1)."""
@@ -1130,7 +1145,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
         )
 
         num_realizations = self.cone_num_realizations
-        mini_batch_size = self.CONE_MINI_BATCH_SIZE
+        mini_batch_size = self.cone_mini_batch_size
         use_all = self.cone_slices_per_realization == "all"
         mix = self.cone_mix_realizations
 
