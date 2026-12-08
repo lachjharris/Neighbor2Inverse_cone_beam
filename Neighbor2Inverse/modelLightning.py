@@ -432,6 +432,11 @@ class Neighbor2InverseSlice(pl.LightningModule):
             raise ValueError(f"ema_decays must be distinct, got {self.ema_decays!r}")
         if self.ema_decays and not self.coneBeam:
             raise NotImplementedError("ema_decays is only implemented for the cone path (coneBeam: True)")
+        # Cone loss: 'mse' (default) or 'l1' (upstream's l1: mean |.| for both L_Nei and L_reg).
+        # Training, val_loss (LR scheduler, checkpoints) and val_loss1/2 use this loss; with 'l1'
+        # validation also logs the MSE L_Nei (val_loss1_mse), comparable with MSE runs.
+        if self.coneBeam and self.loss_type not in ("mse", "l1"):
+            raise ValueError(f"cone loss_type must be 'mse' or 'l1', got {self.loss_type!r}")
         self._ema = {}         # decay -> {parameter name: float32 tensor}, bias-corrected EMA
         self._ema_steps = 0    # optimizer updates averaged so far (the same for every decay)
 
@@ -1068,10 +1073,16 @@ class Neighbor2InverseSlice(pl.LightningModule):
             if self.regularizer:
                 # Upstream: loss = Lambda1*L_Nei + Lambda2*w*L_reg; exp_diff carries no gradient.
                 diff = noisy_output.float() - batch_sub2.float() # f(g1(y)) - g2(y)
-                loss_nei = torch.mean(diff ** 2)                 # L_Nei
-                loss_reg = torch.mean((diff - batch_exp) ** 2)   # L_reg
+                if self.loss_type == "l1":
+                    loss_nei = torch.mean(torch.abs(diff))               # L_Nei (L1)
+                    loss_reg = torch.mean(torch.abs(diff - batch_exp))   # L_reg (L1)
+                else:
+                    loss_nei = torch.mean(diff ** 2)                 # L_Nei
+                    loss_reg = torch.mean((diff - batch_exp) ** 2)   # L_reg
                 loss = self.Lambda1 * loss_nei + self.Lambda2 * reg_weight * loss_reg
                 del diff
+            elif self.loss_type == "l1":
+                loss = torch.mean(torch.abs(noisy_output.float() - batch_sub2.float()))  # L1
             else:
                 loss = self.loss(noisy_output, batch_sub2)       # MSE (same as loss_nei above)
             self.manual_backward(loss)                           # backpropagation
@@ -1364,8 +1375,10 @@ class Neighbor2InverseSlice(pl.LightningModule):
         # Mini-batched forward passes; accumulate an element-weighted mean so the
         # result equals the MSE over all slices regardless of the batch split.
         sq_err_sum = 0.0
+        abs_err_sum = 0.0   # loss_type 'l1' only
         reg_err_sum = 0.0
         n_elements = 0
+        l1 = self.loss_type == "l1"
 
         for start in range(0, reco_sub1.shape[0], self.val_batch_size):
             batch_sub1 = reco_sub1[start:start + self.val_batch_size].unsqueeze(1)
@@ -1376,15 +1389,21 @@ class Neighbor2InverseSlice(pl.LightningModule):
 
             diff = noisy_output.float() - batch_sub2.float()
             sq_err_sum += float((diff ** 2).sum())
+            if l1:
+                abs_err_sum += float(diff.abs().sum())
             if self.regularizer:
                 batch_exp_diff = exp_diff[start:start + self.val_batch_size].unsqueeze(1)
-                reg_err_sum += float(((diff - batch_exp_diff) ** 2).sum())
+                if l1:
+                    reg_err_sum += float((diff - batch_exp_diff).abs().sum())
+                else:
+                    reg_err_sum += float(((diff - batch_exp_diff) ** 2).sum())
             n_elements += batch_sub2.numel()
             del diff
+        nei_err_sum = abs_err_sum if l1 else sq_err_sum   # L_Nei in the training loss
 
         if self.regularizer:
             # Upstream validation: weight fixed at 1, val_loss = Lambda1*L_Nei + Lambda2*L_reg.
-            loss_nei = sq_err_sum / n_elements
+            loss_nei = nei_err_sum / n_elements
             loss_reg = reg_err_sum / n_elements
             loss = torch.tensor(self.Lambda1 * loss_nei + self.Lambda2 * loss_reg, device=self.device)
             del exp_diff
@@ -1395,8 +1414,12 @@ class Neighbor2InverseSlice(pl.LightningModule):
             self.log("val_loss1", loss_nei, on_epoch=True, sync_dist=True, batch_size=1)
             self.log("val_loss2", loss_reg, on_epoch=True, sync_dist=True, batch_size=1)
         else:
-            loss = torch.tensor(sq_err_sum / n_elements, device=self.device)
+            loss = torch.tensor(nei_err_sum / n_elements, device=self.device)
             print(f"Cone validation loss for {scan_id}: {float(loss):.6f}")
+        if l1:
+            # MSE L_Nei on the same pair: comparable with MSE runs' val_loss1 / L_Nei.
+            print(f"Cone validation MSE L_Nei for {scan_id}: {sq_err_sum / n_elements:.6f}")
+            self.log("val_loss1_mse", sq_err_sum / n_elements, on_epoch=True, sync_dist=True, batch_size=1)
 
         self.log(
             "val_loss",
@@ -1412,6 +1435,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
         # checkpoint selection, which stay on the raw val_loss above.
         for decay in self.ema_ready():
             sq_err_ema = 0.0
+            abs_err_ema = 0.0
             with self.ema_weights(decay):
                 for start in range(0, reco_sub1.shape[0], self.val_batch_size):
                     batch_sub1 = reco_sub1[start:start + self.val_batch_size].unsqueeze(1)
@@ -1419,11 +1443,18 @@ class Neighbor2InverseSlice(pl.LightningModule):
                     noisy_inpt, pad = pad_to_divisible(batch_sub1, 32)
                     with self._step_autocast():  # no weight cache, so the swapped-in EMA weights are used
                         noisy_output = unpad_from_divisible(self(noisy_inpt), pad)
-                    sq_err_ema += float(((noisy_output.float() - batch_sub2.float()) ** 2).sum())
-            loss_ema = sq_err_ema / n_elements
+                    d_ema = noisy_output.float() - batch_sub2.float()
+                    sq_err_ema += float((d_ema ** 2).sum())
+                    if l1:
+                        abs_err_ema += float(d_ema.abs().sum())
+                    del d_ema
+            loss_ema = (abs_err_ema if l1 else sq_err_ema) / n_elements
             print(f"Cone EMA validation for {scan_id} (decay {decay:g}, {self._ema_steps} updates): "
-                  f"L_Nei={loss_ema:.6f}")
+                  f"L_Nei={loss_ema:.6f}" + (f" (L1), L_Nei_mse={sq_err_ema / n_elements:.6f}" if l1 else ""))
             self.log(f"val_loss1_{self.ema_tag(decay)}", loss_ema, on_epoch=True, sync_dist=True, batch_size=1)
+            if l1:
+                self.log(f"val_loss1_mse_{self.ema_tag(decay)}", sq_err_ema / n_elements,
+                         on_epoch=True, sync_dist=True, batch_size=1)
 
         return loss
 

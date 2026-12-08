@@ -23,7 +23,7 @@ torch.set_float32_matmul_precision('medium')
 def check_cone_config(trainparams):
     """
     The cone-beam path currently implements only projection subsampling
-    with the Neighbor loss (L_Nei, MSE), optionally with L_reg (regularizer: True).
+    with the Neighbor loss (L_Nei, MSE or L1), optionally with L_reg (regularizer: True).
     Fail loudly on anything else instead of silently ignoring it.
     """
     lp = trainparams['lightning_params']
@@ -33,8 +33,8 @@ def check_cone_config(trainparams):
         unsupported.append(f"subsampling='{lp['subsampling']}' (only 'projection')")
     if lp.get('dataFidelity', False):
         unsupported.append("dataFidelity=True")
-    if lp.get('loss_type', 'mse') != 'mse':
-        unsupported.append(f"loss_type='{lp['loss_type']}' (only 'mse')")
+    if lp.get('loss_type', 'mse') not in ('mse', 'l1'):
+        unsupported.append(f"loss_type='{lp['loss_type']}' (only 'mse' or 'l1')")
     if trainparams.get('dataset', {}).get('sparseSampling', 1) != 1:
         unsupported.append("sparseSampling != 1")
 
