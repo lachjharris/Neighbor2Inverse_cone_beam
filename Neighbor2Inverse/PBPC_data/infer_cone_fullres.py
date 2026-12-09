@@ -62,7 +62,7 @@ import torch
 import yaml
 
 from network import UNet
-from modelLightning import Neighbor2InverseSlice
+from modelLightning import Neighbor2InverseSlice, cone_neg_log
 from astra_cone_array import _create_circular_mask
 
 torch.set_float32_matmul_precision("medium")
@@ -99,7 +99,10 @@ def halfres_volume(model, row, out_dir, chunk=64):
             block = data[s0:s1, :rows, :cols].astype(np.float32)
             binned[s0:s1] = block.reshape(s1 - s0, rows // 2, 2, cols // 2, 2).mean(axis=(2, 4))
     print(f"binned projections {binned.shape}: mean {binned.mean():.5f}")
-    thickness = model._paganin_thickness_m(binned)          # half-res Paganin, metres
+    if model.doPhaseRetrieval:
+        thickness = model._paganin_thickness_m(binned)          # half-res Paganin, metres
+    else:
+        thickness, _ = cone_neg_log(binned)                     # no phase retrieval: -ln(I/I0), the only log
     del binned
     vol = model.reconstruct_cone(torch.from_numpy(thickness),
                                  detector_offset_m=float(row["detector_offset_m"]),

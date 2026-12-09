@@ -37,7 +37,7 @@ import h5py
 import torch
 import yaml
 
-from modelLightning import compute_paganin_batch, Neighbor2InverseSlice
+from modelLightning import compute_paganin_batch, Neighbor2InverseSlice, cone_neg_log
 from astra_cone_array import astra_cone_from_array
 
 NEIGHBOR_FACTOR = 2  # Neighbor subsampling halves rows and columns
@@ -91,6 +91,29 @@ def phase_retrieve_fullres(path_proj, mu, sigma, pixel_size_mm, batchsizePR, chu
     return thickness_m
 
 
+def neg_log_fullres(path_proj):
+    """
+    No phase retrieval (lightning_params.doPhaseRetrieval False): -ln(I/I0) of every full-res
+    projection, rows [:DETECTOR_ROWS], with the training code's cone_neg_log (the only log).
+    Returns [angle, row, col] float32 and the number of clipped values.
+    """
+    with h5py.File(path_proj, "r") as f:
+        data = f["images"]
+        n_angles, n_rows_file, n_cols = data.shape
+        if n_angles != N_PROJECTIONS or n_rows_file < DETECTOR_ROWS:
+            raise ValueError(
+                f"{path_proj}: projection data shape {data.shape} does not match the expected "
+                f"{N_PROJECTIONS} angles and at least {DETECTOR_ROWS} rows"
+            )
+        out = np.empty((n_angles, DETECTOR_ROWS, n_cols), dtype=np.float32)
+        n_clipped = 0
+        for start in range(0, n_angles, 64):
+            stop = min(start + 64, n_angles)
+            out[start:stop], n = cone_neg_log(data[start:stop, :DETECTOR_ROWS])
+            n_clipped += n
+    return out, n_clipped
+
+
 def update_stats_file(stats_path, new_rows):
     """Replace rows with the same scan_id, keep the rest (no duplicate rows)."""
     df_new = pd.DataFrame(new_rows)
@@ -114,15 +137,22 @@ def main():
         N_PROJECTIONS = int(lp["cone_n_projections"])
     print(f"frames per scan: {N_PROJECTIONS}, total_rotation_deg: {lp['coneBeam_params']['total_rotation_deg']}")
 
-    PR_params = lp["PR_params"]
-    mu, sigma = paganin_constants(PR_params)
-    pixel_size_full_mm = PR_params["pixel_size"] / NEIGHBOR_FACTOR
-
+    phase_retrieval = bool(lp.get("doPhaseRetrieval", True))
     cone_params = dict(lp["coneBeam_params"])
     cone_params["true_pixel_size_m"] = cone_params["true_pixel_size_m"] / NEIGHBOR_FACTOR
 
-    print(f"full-res Paganin pixel: {pixel_size_full_mm} mm, "
-          f"full-res detector pixel: {cone_params['true_pixel_size_m']} m")
+    if phase_retrieval:
+        PR_params = lp["PR_params"]
+        mu, sigma = paganin_constants(PR_params)
+        pixel_size_full_mm = PR_params["pixel_size"] / NEIGHBOR_FACTOR
+        print(f"full-res Paganin pixel: {pixel_size_full_mm} mm, "
+              f"full-res detector pixel: {cone_params['true_pixel_size_m']} m")
+    else:
+        # Same rule as the model: the log is taken once (cone_neg_log), never by the FDK wrapper.
+        if cone_params.get("log_correction", True):
+            raise ValueError("doPhaseRetrieval False needs coneBeam_params.log_correction: False (log taken once)")
+        cone_params["clip_nonpositive"] = False
+        print(f"NO phase retrieval: FDK of -ln(I/I0); full-res detector pixel: {cone_params['true_pixel_size_m']} m")
 
     df_scans = pd.concat([pd.read_csv(p) for p in args.csvs], ignore_index=True)
     if df_scans["scan_id"].duplicated().any():
@@ -135,11 +165,15 @@ def main():
         scan_id = str(row["scan_id"])
         print(f"\n=== {scan_id} ===")
 
-        thickness_m = phase_retrieve_fullres(
-            row["path_proj"], mu, sigma, pixel_size_full_mm,
-            PR_params["batchsizePR"], args.chunk_angles, device,
-        )
-        print("phase-retrieved:", thickness_m.shape)
+        if phase_retrieval:
+            thickness_m = phase_retrieve_fullres(
+                row["path_proj"], mu, sigma, pixel_size_full_mm,
+                PR_params["batchsizePR"], args.chunk_angles, device,
+            )
+            print("phase-retrieved:", thickness_m.shape)
+        else:
+            thickness_m, n_clipped = neg_log_fullres(row["path_proj"])   # line integrals, not thickness
+            print(f"-ln(I/I0): {thickness_m.shape}, clipped values: {n_clipped}")
 
         reco = astra_cone_from_array(
             thickness_m,

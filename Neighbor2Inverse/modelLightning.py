@@ -246,6 +246,21 @@ class Neighbor2NeighborModule(pl.LightningModule):
            'monitor': 'val_loss'}
         
 
+def cone_neg_log(proj):
+    """
+    -ln(I/I0) of flat-field-corrected projections (numpy, any shape), for cone training without
+    phase retrieval. This is the ONLY log in that path: the FDK wrapper is then called with
+    log_correction False and clip_nonpositive False. Values <= EPS (and NaN) are clipped to EPS
+    first, as the wrapper's own log does. Returns (float32 array, number of clipped values).
+    """
+    eps = np.finfo(np.float32).eps
+    p = np.asarray(proj, dtype=np.float32)
+    bad = ~(p > eps)                      # also catches NaN
+    n_clipped = int(bad.sum())
+    out = -np.log(np.where(bad, eps, p)).astype(np.float32)
+    return out, n_clipped
+
+
 def summary_stats(x, chunk=64):
     """
     Diagnostic summary of a numpy array or torch tensor: mean, std, min, max over finite
@@ -410,6 +425,16 @@ class Neighbor2InverseSlice(pl.LightningModule):
 
         self.coneBeam = coneBeam
         self.coneBeam_params = coneBeam_params or {}
+        # Cone path: doPhaseRetrieval True (all runs so far): subsample -> Paganin -> FDK.
+        # False: subsample -> -ln(I/I0) (cone_neg_log) -> FDK, no Paganin; phase retrieval is done
+        # afterwards on the denoised volume. The log is taken once, in cone_neg_log, so the FDK
+        # wrapper's own log must be off (coneBeam_params.log_correction: False, stated explicitly).
+        if self.coneBeam and not self.doPhaseRetrieval:
+            if self.coneBeam_params.get("log_correction", True):
+                raise ValueError(
+                    "doPhaseRetrieval False takes -ln(I/I0) in cone_neg_log; set coneBeam_params."
+                    "log_correction: False explicitly so the log is not taken twice"
+                )
 
         # Cone training reuses each expensive FDK volume for multiple
         # genuine U-Net optimizer updates.
@@ -527,6 +552,8 @@ class Neighbor2InverseSlice(pl.LightningModule):
         )
 
         cone_params = self.coneBeam_params.copy()
+        if self.coneBeam and not self.doPhaseRetrieval:
+            cone_params["clip_nonpositive"] = False   # -ln(I/I0) line integrals may be negative
 
         if detector_offset_m is not None:
             cone_params["horizontal_detector_offset_m"] = float(
@@ -686,15 +713,27 @@ class Neighbor2InverseSlice(pl.LightningModule):
         print(f"  diag {tag} proj    g1: {summary_stats(g1)}")
         print(f"  diag {tag} proj    g2: {summary_stats(g2)}")
 
-        # Paganin phase (thickness) retrieval for both halves first (moved to CPU), then FDK, to limit peak GPU memory.
-        g1_phase_m = self._paganin_thickness_m(g1)
-        del g1
-        g2_phase_m = self._paganin_thickness_m(g2)
-        del g2
+        if self.doPhaseRetrieval:
+            # Paganin phase (thickness) retrieval for both halves first (moved to CPU), then FDK, to limit peak GPU memory.
+            g1_phase_m = self._paganin_thickness_m(g1)
+            del g1
+            g2_phase_m = self._paganin_thickness_m(g2)
+            del g2
 
-        print(f"Cone Paganin pair: g1={g1_phase_m.shape}, g2={g2_phase_m.shape}")
-        print(f"  diag {tag} paganin g1: {summary_stats(g1_phase_m)}")
-        print(f"  diag {tag} paganin g2: {summary_stats(g2_phase_m)}")
+            print(f"Cone Paganin pair: g1={g1_phase_m.shape}, g2={g2_phase_m.shape}")
+            print(f"  diag {tag} paganin g1: {summary_stats(g1_phase_m)}")
+            print(f"  diag {tag} paganin g2: {summary_stats(g2_phase_m)}")
+        else:
+            # No phase retrieval: -ln(I/I0) of each half (the only log; see cone_neg_log). The
+            # names g*_phase_m are kept for the FDK code below; these are line integrals, not thickness.
+            g1_phase_m, n1 = cone_neg_log(g1)
+            del g1
+            g2_phase_m, n2 = cone_neg_log(g2)
+            del g2
+            print(f"Cone -ln(I/I0) pair (no phase retrieval): g1={g1_phase_m.shape}, g2={g2_phase_m.shape}, "
+                  f"clipped values: g1 {n1}, g2 {n2}")
+            print(f"  diag {tag} neglog  g1: {summary_stats(g1_phase_m)}")
+            print(f"  diag {tag} neglog  g2: {summary_stats(g2_phase_m)}")
 
         # Cone-beam FDK. Rebinding each name drops the numpy array as it moves to the GPU.
         g1_phase_m = torch.from_numpy(g1_phase_m).to(self.device) # move data to GPU
@@ -847,7 +886,9 @@ class Neighbor2InverseSlice(pl.LightningModule):
 
         # g1, g2: the realization's masks, applied to every angle as in make_cone_pair
         # ("mirrored": to the TIE-propagated intensities, then Paganin at half resolution)
-        mirrored = self.cone_reg_mode == "mirrored"
+        # Without phase retrieval the pair is R(-ln g(I)) = R g(-ln I), so the correction is exactly
+        # R g(R^-1 f(y)): no TIE, no Paganin, for either cone_reg_mode.
+        mirrored = self.cone_reg_mode == "mirrored" and self.doPhaseRetrieval
         f1 = np.empty((n_projections, detector_rows // 2, n_cols // 2), dtype=np.float32)
         f2 = np.empty_like(f1)
         i_min, i_max, n_unphys = np.inf, -np.inf, 0

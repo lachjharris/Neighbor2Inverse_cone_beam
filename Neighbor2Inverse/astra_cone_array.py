@@ -246,10 +246,16 @@ def astra_cone_from_array(
     horizontal_sample_offset_m: float = 0,
     vertical_sample_offset_m: float = 0,
     fbp_filter: str | None = None,
+    clip_nonpositive: bool = True,
 ) -> np.ndarray:
     """
     Perform 3D CUDA cone-beam FDK reconstruction from an
     in-memory projection array.
+
+    clip_nonpositive (default True, the original behaviour): values <= 0 (and NaN) are set to
+    EPSILON before the optional log. Set False for projections that are already line integrals
+    and may be negative (e.g. -ln(I/I0) without phase retrieval); only NaN is then replaced (by 0).
+    log_correction must be False in that case.
 
     Input projection shape:
         [angle, detector_row, detector_col]
@@ -316,14 +322,19 @@ def astra_cone_from_array(
     ) = projections.shape
 
     # Protect log correction.
-    projections = np.where(
-        np.logical_or(
-            projections <= 0,
-            np.isnan(projections),
-        ),
-        EPSILON,
-        projections,
-    )
+    if clip_nonpositive:
+        projections = np.where(
+            np.logical_or(
+                projections <= 0,
+                np.isnan(projections),
+            ),
+            EPSILON,
+            projections,
+        )
+    else:
+        if log_correction:
+            raise ValueError("clip_nonpositive=False needs log_correction=False (the log needs positive input)")
+        projections = np.where(np.isnan(projections), 0.0, projections).astype(np.float32)
 
     if log_correction:
         np.log(
