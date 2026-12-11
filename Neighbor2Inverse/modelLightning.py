@@ -341,6 +341,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
                 reg_weight_max = None,
                 ema_decays = None,
                 cone_mini_batch_size = None,
+                reg_ramp_epochs = None,
 
                 ):
         
@@ -388,6 +389,13 @@ class Neighbor2InverseSlice(pl.LightningModule):
         self.increase_ratio = increase_ratio
         # Optional cap on the cone L_reg weight (cone_reg_weight): None -> upstream's uncapped ramp.
         self.reg_weight_max = None if reg_weight_max is None else float(reg_weight_max)
+        # Optional length of the cone L_reg ramp in epochs, separate from the run length n_epoch:
+        # None -> n_epoch (upstream). E.g. n_epoch 150, reg_ramp_epochs 100, reg_weight_max 1.0:
+        # epochs 0-99 exactly as a 100-epoch run, then the weight held at 1.0 for epochs 100-149.
+        if reg_ramp_epochs is not None and (isinstance(reg_ramp_epochs, bool) or int(reg_ramp_epochs) != reg_ramp_epochs
+                                            or int(reg_ramp_epochs) < 1):
+            raise ValueError(f"reg_ramp_epochs must be a positive integer, got {reg_ramp_epochs!r}")
+        self.reg_ramp_epochs = None if reg_ramp_epochs is None else int(reg_ramp_epochs)
         self.n_epoch = n_epoch
         self.lr = lr
         self.loss_type = loss_type
@@ -774,8 +782,10 @@ class Neighbor2InverseSlice(pl.LightningModule):
         Upstream's L_reg weight schedule: 0 at epoch 0, increase_ratio * (n_epoch - 1) / n_epoch at the end.
         With reg_weight_max set, the ramp is held at that value once it gets there
         (e.g. increase_ratio 2, reg_weight_max 1, n_epoch 50: weight 1 from epoch 25 on).
+        With reg_ramp_epochs set, the ramp runs over that many epochs instead of n_epoch.
         """
-        w = self.current_epoch / self.n_epoch * self.increase_ratio
+        ramp = self.n_epoch if self.reg_ramp_epochs is None else self.reg_ramp_epochs
+        w = self.current_epoch / ramp * self.increase_ratio
         if self.reg_weight_max is not None:
             w = min(w, self.reg_weight_max)
         return w
