@@ -342,6 +342,7 @@ class Neighbor2InverseSlice(pl.LightningModule):
                 ema_decays = None,
                 cone_mini_batch_size = None,
                 reg_ramp_epochs = None,
+                grad_clip_norm = None,
 
                 ):
         
@@ -396,6 +397,13 @@ class Neighbor2InverseSlice(pl.LightningModule):
                                             or int(reg_ramp_epochs) < 1):
             raise ValueError(f"reg_ramp_epochs must be a positive integer, got {reg_ramp_epochs!r}")
         self.reg_ramp_epochs = None if reg_ramp_epochs is None else int(reg_ramp_epochs)
+        # Optional gradient-norm clipping for the cone path (manual optimisation, so Lightning's
+        # gradient_clip_val does not apply): an update whose total gradient L2 norm exceeds
+        # grad_clip_norm is scaled down to it before optimizer.step(). None -> no clipping.
+        # The logged grad_norm is the norm before clipping; clipped updates are marked CLIPPED.
+        if grad_clip_norm is not None and (isinstance(grad_clip_norm, bool) or float(grad_clip_norm) <= 0):
+            raise ValueError(f"grad_clip_norm must be a positive number, got {grad_clip_norm!r}")
+        self.grad_clip_norm = None if grad_clip_norm is None else float(grad_clip_norm)
         self.n_epoch = n_epoch
         self.lr = lr
         self.loss_type = loss_type
@@ -1137,7 +1145,11 @@ class Neighbor2InverseSlice(pl.LightningModule):
             else:
                 loss = self.loss(noisy_output, batch_sub2)       # MSE (same as loss_nei above)
             self.manual_backward(loss)                           # backpropagation
-        grad_norm = self._grad_norm()  # before the step, i.e. the gradient this update uses
+        grad_norm = self._grad_norm()  # before the step (and before any clipping)
+        clipped = False
+        if self.grad_clip_norm is not None and np.isfinite(grad_norm) and grad_norm > self.grad_clip_norm:
+            torch.nn.utils.clip_grad_norm_(self.parameters(), self.grad_clip_norm)
+            clipped = True
 
         # Output decomposition for this batch (same output the loss used):
         # loss = err_mean**2 + err_std**2; res = what the network changed.
@@ -1185,6 +1197,8 @@ class Neighbor2InverseSlice(pl.LightningModule):
         # Per-update diagnostics (grep "update e<epoch> <scan>" in the .out file).
         loss_value = loss.item()
         flag = "" if np.isfinite(loss_value) and np.isfinite(grad_norm) else "  NON-FINITE"
+        if clipped:
+            flag += f"  CLIPPED (to {self.grad_clip_norm:g})"
         print(
             f"  update e{self.current_epoch} {scan_id} "
             f"r{realization_idx} b{batch_number}: "
